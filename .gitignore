@@ -1,0 +1,14 @@
+# local build output
+gui/target/
+# local third-party tools / binaries (evclean-gui.exe is attached to Releases)
+everything/
+es.exe
+evclean-gui.exe
+# local cleanup logs / plans
+cleanup_*.log
+cleanup_*.txt
+# local packaging output
+dist/
+# python
+__pycache__/
+*.pyc
