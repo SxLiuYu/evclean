@@ -7,7 +7,7 @@
 //!   勾选后提交审批，审批弹窗只显示分类和大小，不甩原始路径。
 //! - 「Everything 搜索」：直接用 es.exe 查 Everything 的 NTFS 索引，适合进阶排查。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -567,8 +567,24 @@ fn metadata_matches(entry: &FileEntry, meta: &std::fs::Metadata) -> bool {
     true
 }
 
-fn verify_entry(entry: &FileEntry) -> Result<(), String> {
-    if is_protected(&entry.path) {
+/// 一键清理里明确要清理的系统子目录（这些在通用保护规则下会被拦，但属于安全清理目标）
+fn is_safe_category_path(path: &str) -> bool {
+    let p = normalize_for_check(path);
+    if p.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    const ALLOW: [&str; 4] = [
+        r"c:\windows\temp\",
+        r"c:\windows\softwaredistribution\download\",
+        r"c:\windows\logs\",
+        r"c:\programdata\microsoft\windows\wer\",
+    ];
+    ALLOW.iter().any(|pre| p.starts_with(pre))
+}
+
+fn verify_entry(entry: &FileEntry, allow_category_paths: bool) -> Result<(), String> {
+    let allowed_system = allow_category_paths && is_safe_category_path(&entry.path);
+    if !allowed_system && is_protected(&entry.path) {
         return Err("受保护路径".to_string());
     }
     let meta = std::fs::metadata(&entry.path).map_err(|_| "文件不存在".to_string())?;
@@ -599,25 +615,42 @@ fn drive_root_of(path: &str) -> Option<String> {
 
 /// 只有固定磁盘上存在可用回收站时才允许「移入回收站」；否则跳过，绝不悄悄改成永久删除
 fn recycle_available(path: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let Some(root) = drive_root_of(path) else {
         return false;
     };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(&v) = map.get(&root) {
+            return v;
+        }
+    }
     let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
     let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    if dtype != 3 {
+    let ok = if dtype != 3 {
         // DRIVE_FIXED
-        return false;
-    }
-    let mut info = ShQueryRbInfo {
-        cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
-        size: 0,
-        num_items: 0,
+        false
+    } else {
+        let mut info = ShQueryRbInfo {
+            cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
+            size: 0,
+            num_items: 0,
+        };
+        unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) == 0 }
     };
-    unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) == 0 }
+    if let Ok(mut map) = cache.lock() {
+        map.insert(root, ok);
+    }
+    ok
 }
 
-fn verify_for_delete(entry: &FileEntry, permanent: bool) -> Result<(), String> {
-    verify_entry(entry)?;
+fn verify_for_delete(
+    entry: &FileEntry,
+    permanent: bool,
+    allow_category_paths: bool,
+) -> Result<(), String> {
+    verify_entry(entry, allow_category_paths)?;
     if !permanent && !recycle_available(&entry.path) {
         return Err("回收站不可用，已跳过（不会改成永久删除）".to_string());
     }
@@ -1141,6 +1174,7 @@ struct App {
     cats_loading: bool,
     // 通用
     status: String,
+    notice: Option<String>,
     log: Vec<String>,
     busy: Busy,
     tx: Sender<Msg>,
@@ -1178,6 +1212,7 @@ impl App {
             recycle_bin: None,
             cats_loading: false,
             status,
+            notice: None,
             log: Vec::new(),
             busy: Busy::Idle,
             tx,
@@ -1285,6 +1320,7 @@ impl App {
         }
         self.approval_kind = ApproveKind::Clean(cats);
         self.approval_rejected = 0;
+        self.notice = None;
         self.step = transition(self.step, FlowEvent::Submit);
     }
 
@@ -1298,6 +1334,7 @@ impl App {
         }
         self.approval_kind = ApproveKind::Clean(vec![rb]);
         self.approval_rejected = 0;
+        self.notice = None;
         self.step = transition(self.step, FlowEvent::Submit);
     }
 
@@ -1327,12 +1364,14 @@ impl App {
                         })
                         .collect();
                     let mut bad: Vec<String> = Vec::new();
+                    let mut valid = 0usize;
                     for e in &entries {
-                        if let Err(err) = verify_for_delete(e, permanent) {
-                            bad.push(format!("{}：{err}", e.path));
+                        match verify_for_delete(e, permanent, false) {
+                            Ok(()) => valid += 1,
+                            Err(err) => bad.push(format!("{}：{err}", e.path)),
                         }
                     }
-                    if !bad.is_empty() {
+                    if valid == 0 && !bad.is_empty() {
                         let _ = tx.send(Msg::PreflightFailed {
                             count: bad.len(),
                             sample: bad.into_iter().take(10).collect(),
@@ -1344,7 +1383,7 @@ impl App {
                     let mut failed = 0usize;
                     let mut bytes = 0u64;
                     for e in &entries {
-                        let res = match verify_for_delete(e, permanent) {
+                        let res = match verify_for_delete(e, permanent, false) {
                             Ok(()) => delete_path(&e.path, permanent),
                             Err(err) => Err(err),
                         };
@@ -1393,8 +1432,10 @@ impl App {
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
-                    // 预检：任何一项在审批后发生变化就整批取消，一个文件都不删
+                    // 预检：统计仍然有效（身份/大小/修改时间/受保护规则都通过）的条目；
+                    // 变化或不存在的文件会在下面逐个跳过，不会误删；只有全部无效才整批取消
                     let mut bad: Vec<String> = Vec::new();
+                    let mut valid = 0usize;
                     for cat in &targets {
                         if cat.special == CatSpecial::RecycleBin {
                             let (cur_size, cur_count) = recycle_bin_info();
@@ -1406,16 +1447,19 @@ impl App {
                                     cur_count,
                                     human_size(cur_size)
                                 ));
+                            } else {
+                                valid += 1;
                             }
                             continue;
                         }
                         for entry in &cat.files {
-                            if let Err(e) = verify_for_delete(entry, permanent) {
-                                bad.push(format!("{}：{e}", entry.path));
+                            match verify_for_delete(entry, permanent, true) {
+                                Ok(()) => valid += 1,
+                                Err(e) => bad.push(format!("{}：{e}", entry.path)),
                             }
                         }
                     }
-                    if !bad.is_empty() {
+                    if valid == 0 && !bad.is_empty() {
                         let _ = tx.send(Msg::PreflightFailed {
                             count: bad.len(),
                             sample: bad.into_iter().take(10).collect(),
@@ -1430,29 +1474,42 @@ impl App {
                     let mut bytes_total = 0u64;
                     for cat in &targets {
                         if cat.special == CatSpecial::RecycleBin {
-                            match empty_recycle_bin() {
-                                Ok(()) => {
-                                    ok_items += cat.count;
-                                    bytes_total += cat.size;
-                                    total_items += cat.count;
-                                    let _ = tx.send(Msg::CatDone {
-                                        name: cat.name.clone(),
-                                        ok: cat.count,
-                                        failed: 0,
-                                        bytes: cat.size,
-                                        err: None,
-                                    });
-                                }
-                                Err(e) => {
-                                    failed_items += cat.count;
-                                    total_items += cat.count;
-                                    let _ = tx.send(Msg::CatDone {
-                                        name: cat.name.clone(),
-                                        ok: 0,
-                                        failed: cat.count,
-                                        bytes: 0,
-                                        err: Some(e),
-                                    });
+                            let (cur_size, cur_count) = recycle_bin_info();
+                            if cur_size != cat.size || cur_count != cat.count {
+                                failed_items += cat.count;
+                                total_items += cat.count;
+                                let _ = tx.send(Msg::CatDone {
+                                    name: cat.name.clone(),
+                                    ok: 0,
+                                    failed: cat.count,
+                                    bytes: 0,
+                                    err: Some("回收站内容已变化，请重新确认".to_string()),
+                                });
+                            } else {
+                                match empty_recycle_bin() {
+                                    Ok(()) => {
+                                        ok_items += cat.count;
+                                        bytes_total += cat.size;
+                                        total_items += cat.count;
+                                        let _ = tx.send(Msg::CatDone {
+                                            name: cat.name.clone(),
+                                            ok: cat.count,
+                                            failed: 0,
+                                            bytes: cat.size,
+                                            err: None,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        failed_items += cat.count;
+                                        total_items += cat.count;
+                                        let _ = tx.send(Msg::CatDone {
+                                            name: cat.name.clone(),
+                                            ok: 0,
+                                            failed: cat.count,
+                                            bytes: 0,
+                                            err: Some(e),
+                                        });
+                                    }
                                 }
                             }
                         } else {
@@ -1463,7 +1520,7 @@ impl App {
                             let mut bytes = 0u64;
                             let mut skipped_logged = 0usize;
                             for (k, entry) in cat.files.iter().enumerate() {
-                                let res = match verify_for_delete(entry, permanent) {
+                                let res = match verify_for_delete(entry, permanent, true) {
                                     Ok(()) => delete_path(&entry.path, permanent),
                                     Err(err) => Err(err),
                                 };
@@ -1574,9 +1631,11 @@ impl App {
                 }
                 Msg::PreflightFailed { count, sample } => {
                     self.busy = Busy::Idle;
-                    self.status = format!(
-                        "已取消清理：有 {count} 项文件已变化或受保护，未删除任何文件；请重新统计后再审批"
+                    let msg = format!(
+                        "删除前复核未通过：有 {count} 项文件已变化或受保护，未删除任何文件；请查看操作记录"
                     );
+                    self.status = "清理已取消，未删除任何文件".to_string();
+                    self.notice = Some(msg);
                     self.log.push(format!(
                         "删除前复核未通过：{count} 项变化/受保护，未执行删除"
                     ));
@@ -1900,10 +1959,18 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).strong().size(15.0));
             });
+            if let Some(notice) = &self.notice {
+                ui.label(
+                    egui::RichText::new(notice)
+                        .strong()
+                        .size(14.5)
+                        .color(egui::Color32::from_rgb(200, 90, 0)),
+                );
+            }
             if !self.log.is_empty() {
-                egui::CollapsingHeader::new(format!("操作记录 ({})", self.log.len())).show(
-                    ui,
-                    |ui| {
+                egui::CollapsingHeader::new(format!("操作记录 ({})", self.log.len()))
+                    .default_open(self.notice.is_some())
+                    .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .max_height(120.0)
                             .show(ui, |ui| {
@@ -1911,8 +1978,7 @@ impl App {
                                     ui.label(egui::RichText::new(line).small().monospace());
                                 }
                             });
-                    },
-                );
+                    });
             }
             ui.add_space(2.0);
         });
@@ -2550,17 +2616,17 @@ mod tests {
             id: file_identity(&path),
         };
         assert!(entry.id.is_some());
-        assert!(verify_entry(&entry).is_ok());
+        assert!(verify_entry(&entry, false).is_ok());
 
         // 换成同路径、同大小的新文件：文件身份变了，必须拒绝
         std::fs::remove_file(&p).unwrap();
         std::fs::write(&p, b"world").unwrap();
-        let err = verify_entry(&entry).unwrap_err();
+        let err = verify_entry(&entry, false).unwrap_err();
         assert!(err.contains("身份") || err.contains("变化"), "got {err}");
 
         // 文件被删掉也要拒绝
         std::fs::remove_file(&p).unwrap();
-        assert!(verify_entry(&entry).is_err());
+        assert!(verify_entry(&entry, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2618,5 +2684,20 @@ mod tests {
         };
         assert!(!keep_file_item(&dir));
         assert!(keep_file_item(&file));
+    }
+
+    #[test]
+    fn category_safe_paths_allow_only_known_windows_subdirs() {
+        assert!(is_safe_category_path(r"C:\Windows\Temp\a.tmp"));
+        assert!(is_safe_category_path(
+            r"C:\Windows\SoftwareDistribution\Download\x.cab"
+        ));
+        assert!(is_safe_category_path(r"C:\Windows\Logs\CBS\a.log"));
+        assert!(is_safe_category_path(
+            r"C:\ProgramData\Microsoft\Windows\WER\Report\a.wer"
+        ));
+        assert!(!is_safe_category_path(r"C:\Windows\System32\a.dll"));
+        assert!(!is_safe_category_path(r"C:\Windows\Temp\..\System32\a.dll"));
+        assert!(!is_safe_category_path(r"C:\Users\a\file"));
     }
 }
