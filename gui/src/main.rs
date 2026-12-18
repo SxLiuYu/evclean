@@ -7,7 +7,7 @@
 //!   勾选后提交审批，审批弹窗只显示分类和大小，不甩原始路径。
 //! - 「Everything 搜索」：直接用 es.exe 查 Everything 的 NTFS 索引，适合进阶排查。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -446,6 +446,222 @@ fn empty_recycle_bin() -> Result<(), String> {
     }
 }
 
+// ---------- 文件身份与删除前复核 ----------
+
+#[repr(C)]
+struct ByHandleFileInformation {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *mut core::ffi::c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn GetFileInformationByHandle(
+        h_file: *mut core::ffi::c_void,
+        lp_file_information: *mut ByHandleFileInformation,
+    ) -> i32;
+    fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct FileId {
+    volume: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// 一条被冻结的清理条目：扫描时的路径、大小、修改时间和文件 ID（卷 + 文件索引）
+#[derive(Clone, Debug)]
+struct FileEntry {
+    path: String,
+    size: u64,
+    mtime_ft: i64,
+    id: Option<FileId>,
+}
+
+fn system_time_to_ft(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => {
+            (d.as_secs() as i64 + 11_644_473_600) * 10_000_000 + (d.subsec_nanos() as i64 / 100)
+        }
+        Err(_) => 0,
+    }
+}
+
+fn file_identity(path: &str) -> Option<FileId> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0x0080, // FILE_READ_ATTRIBUTES
+            7,      // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            std::ptr::null_mut(),
+            3,           // OPEN_EXISTING
+            0x0200_0000, // FILE_FLAG_BACKUP_SEMANTICS
+            std::ptr::null_mut(),
+        )
+    };
+    let invalid = (-1isize) as *mut core::ffi::c_void;
+    if handle.is_null() || handle == invalid {
+        return None;
+    }
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some(FileId {
+        volume: info.dw_volume_serial_number,
+        index_high: info.n_file_index_high,
+        index_low: info.n_file_index_low,
+    })
+}
+
+fn metadata_matches(entry: &FileEntry, meta: &std::fs::Metadata) -> bool {
+    if meta.len() != entry.size {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let ft = system_time_to_ft(mtime);
+    if entry.mtime_ft > 0 && ft > 0 {
+        // 给 FAT/exFAT 的 2 秒时间精度留余量
+        if (ft - entry.mtime_ft).abs() > 20_000_000 {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_entry(entry: &FileEntry) -> Result<(), String> {
+    if is_protected(&entry.path) {
+        return Err("受保护路径".to_string());
+    }
+    let meta = std::fs::metadata(&entry.path).map_err(|_| "文件不存在".to_string())?;
+    if !meta.is_file() {
+        return Err("不再是普通文件".to_string());
+    }
+    if !metadata_matches(entry, &meta) {
+        return Err("文件大小或修改时间已变化".to_string());
+    }
+    if let Some(expected) = entry.id {
+        match file_identity(&entry.path) {
+            Some(cur) if cur == expected => {}
+            Some(_) => return Err("文件身份已变化（被替换）".to_string()),
+            None => return Err("无法复核文件身份".to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn drive_root_of(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// 只有固定磁盘上存在可用回收站时才允许「移入回收站」；否则跳过，绝不悄悄改成永久删除
+fn recycle_available(path: &str) -> bool {
+    let Some(root) = drive_root_of(path) else {
+        return false;
+    };
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    if dtype != 3 {
+        // DRIVE_FIXED
+        return false;
+    }
+    let mut info = ShQueryRbInfo {
+        cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
+        size: 0,
+        num_items: 0,
+    };
+    unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) == 0 }
+}
+
+fn verify_for_delete(entry: &FileEntry, permanent: bool) -> Result<(), String> {
+    verify_entry(entry)?;
+    if !permanent && !recycle_available(&entry.path) {
+        return Err("回收站不可用，已跳过（不会改成永久删除）".to_string());
+    }
+    Ok(())
+}
+
+fn dedup_categories(cats: &mut [CleanCat]) {
+    let mut seen: HashSet<FileId> = HashSet::new();
+    for cat in cats.iter_mut() {
+        let mut kept = Vec::with_capacity(cat.files.len());
+        let mut total = 0u64;
+        for entry in cat.files.drain(..) {
+            if let Some(id) = entry.id {
+                if !seen.insert(id) {
+                    continue;
+                }
+            }
+            total += entry.size;
+            kept.push(entry);
+        }
+        cat.files = kept;
+        cat.size = total;
+        cat.count = cat.files.len();
+    }
+}
+
+fn finalize_categories(cats: &mut [CleanCat]) {
+    let mut entries: Vec<&mut FileEntry> =
+        cats.iter_mut().flat_map(|c| c.files.iter_mut()).collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .max(1);
+    let chunk = entries.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for part in entries.chunks_mut(chunk) {
+            scope.spawn(move || {
+                for e in part.iter_mut() {
+                    e.id = file_identity(&e.path);
+                }
+            });
+        }
+    });
+    dedup_categories(cats);
+}
+
+fn is_recycle_only(kind: &ApproveKind) -> bool {
+    matches!(kind, ApproveKind::Clean(cats) if cats.len() == 1 && cats[0].special == CatSpecial::RecycleBin)
+}
+
+fn select_all_target(c: &CleanCat) -> bool {
+    c.size > 0 && c.in_select_all
+}
+
 // ---------- 一键清理分类 ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -460,9 +676,11 @@ struct CleanCat {
     desc: String,
     size: u64,
     count: usize,
-    files: Vec<(String, u64)>,
+    files: Vec<FileEntry>,
     selected: bool,
     special: CatSpecial,
+    /// 是否参与「全选」；旧备份等唯一副本不参与
+    in_select_all: bool,
 }
 
 fn collect_from_root(
@@ -471,7 +689,7 @@ fn collect_from_root(
     include: &[&str],
     exclude: &[&str],
     prefixes: &[&str],
-) -> Result<(Vec<(String, u64)>, u64), String> {
+) -> Result<(Vec<FileEntry>, u64), String> {
     if !root.exists() {
         return Ok((Vec::new(), 0));
     }
@@ -495,7 +713,12 @@ fn collect_from_root(
         }
         let sz = it.size.unwrap_or(0);
         total += sz;
-        files.push((it.filename, sz));
+        files.push(FileEntry {
+            path: it.filename,
+            size: sz,
+            mtime_ft: it.date_modified.unwrap_or(0),
+            id: None,
+        });
     }
     Ok((files, total))
 }
@@ -506,7 +729,7 @@ fn collect_from_roots(
     include: &[&str],
     exclude: &[&str],
     prefixes: &[&str],
-) -> Result<(Vec<(String, u64)>, u64), String> {
+) -> Result<(Vec<FileEntry>, u64), String> {
     let mut all = Vec::new();
     let mut total = 0u64;
     for r in roots {
@@ -517,9 +740,9 @@ fn collect_from_roots(
     Ok((all, total))
 }
 
-fn old_backup_files(dir: &Path) -> (Vec<(String, u64)>, u64) {
+fn old_backup_files(dir: &Path) -> (Vec<FileEntry>, u64) {
     // wecom-refresh 的 .bak 按 base.db / session.db / user.db 各保留最新一份，其余算旧备份
-    let mut entries: Vec<(String, String, std::time::SystemTime, u64)> = Vec::new();
+    let mut entries: Vec<(String, String, i64, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
@@ -536,20 +759,26 @@ fn old_backup_files(dir: &Path) -> (Vec<(String, u64)>, u64) {
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let mtime_ft = system_time_to_ft(mtime);
             let size = meta.map(|m| m.len()).unwrap_or(0);
-            entries.push((key, p.to_string_lossy().to_string(), mtime, size));
+            entries.push((key, p.to_string_lossy().to_string(), mtime_ft, size));
         }
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.2)); // mtime desc
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     let mut total = 0u64;
-    for (key, path, _, size) in entries {
+    for (key, path, mtime_ft, size) in entries {
         if seen.insert(key) {
             continue; // 每类保留最新一份
         }
         total += size;
-        out.push((path, size));
+        out.push(FileEntry {
+            path,
+            size,
+            mtime_ft,
+            id: None,
+        });
     }
     (out, total)
 }
@@ -572,7 +801,7 @@ fn build_categories(es: &str) -> Result<Vec<CleanCat>, String> {
 
     let mut cats: Vec<CleanCat> = Vec::new();
     let mut push =
-        |name: &str, desc: &str, files: Vec<(String, u64)>, size: u64, special: CatSpecial| {
+        |name: &str, desc: &str, files: Vec<FileEntry>, size: u64, special: CatSpecial| {
             cats.push(CleanCat {
                 name: name.to_string(),
                 desc: desc.to_string(),
@@ -581,6 +810,7 @@ fn build_categories(es: &str) -> Result<Vec<CleanCat>, String> {
                 files,
                 selected: false,
                 special,
+                in_select_all: true,
             });
         };
 
@@ -732,19 +962,27 @@ fn build_categories(es: &str) -> Result<Vec<CleanCat>, String> {
         CatSpecial::None,
     );
 
-    // 10. wecom-refresh 旧备份（保留最新一份）
+    // 10. wecom-refresh 旧备份（保留最新一份）；唯一副本，不参与全选
     let (f, s) = old_backup_files(&local.join(r"Temp\wecom-refresh\backups"));
     push(
         "旧备份文件（企业微信导出，保留最新一份）",
-        "之前每次刷新留下的旧数据库备份，只保留最新的",
+        "之前每次刷新留下的旧数据库备份，只保留最新的；需手动勾选",
         f,
         s,
         CatSpecial::None,
     );
+    if let Some(last) = cats.last_mut() {
+        last.in_select_all = false;
+    }
 
-    // 11. 回收站
+    finalize_categories(&mut cats);
+    cats.sort_by_key(|c| std::cmp::Reverse(c.size));
+    Ok(cats)
+}
+
+fn recycle_bin_category() -> CleanCat {
     let (rb_size, rb_count) = recycle_bin_info();
-    cats.push(CleanCat {
+    CleanCat {
         name: "回收站".to_string(),
         desc: "回收站里已删除的文件，清空后不可恢复".to_string(),
         size: rb_size,
@@ -752,17 +990,23 @@ fn build_categories(es: &str) -> Result<Vec<CleanCat>, String> {
         files: Vec::new(),
         selected: false,
         special: CatSpecial::RecycleBin,
-    });
-
-    cats.sort_by_key(|c| std::cmp::Reverse(c.size));
-    Ok(cats)
+        in_select_all: false,
+    }
 }
 
 // ---------- 消息 ----------
 
 enum Msg {
     SearchDone(Result<Vec<EsItem>, String>),
-    CatsScanned(Result<Vec<CleanCat>, String>),
+    CatsScanned(Result<(Vec<CleanCat>, CleanCat), String>),
+    PreflightFailed {
+        count: usize,
+        sample: Vec<String>,
+    },
+    ItemSkipped {
+        path: String,
+        reason: String,
+    },
     DeleteItem {
         path: String,
         ok: bool,
@@ -883,6 +1127,7 @@ struct App {
     auto_search_started: bool,
     // 一键清理
     cats: Vec<CleanCat>,
+    recycle_bin: Option<CleanCat>,
     cats_loading: bool,
     // 通用
     status: String,
@@ -920,6 +1165,7 @@ impl App {
             selected: BTreeSet::new(),
             auto_search_started: false,
             cats: Vec::new(),
+            recycle_bin: None,
             cats_loading: false,
             status,
             log: Vec::new(),
@@ -952,7 +1198,8 @@ impl App {
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = build_categories(es.to_string_lossy().as_ref());
+            let res = build_categories(es.to_string_lossy().as_ref())
+                .map(|cats| (cats, recycle_bin_category()));
             let _ = tx.send(Msg::CatsScanned(res));
             ctx2.request_repaint();
         });
@@ -1031,6 +1278,19 @@ impl App {
         self.step = transition(self.step, FlowEvent::Submit);
     }
 
+    fn submit_recycle_bin(&mut self) {
+        let Some(rb) = self.recycle_bin.clone() else {
+            return;
+        };
+        if rb.size == 0 {
+            self.status = "回收站已经是空的".to_string();
+            return;
+        }
+        self.approval_kind = ApproveKind::Clean(vec![rb]);
+        self.approval_rejected = 0;
+        self.step = transition(self.step, FlowEvent::Submit);
+    }
+
     fn approve_and_delete(&mut self, ctx: &egui::Context) {
         self.step = Step::Idle;
         let kind = std::mem::replace(&mut self.approval_kind, ApproveKind::None);
@@ -1043,38 +1303,64 @@ impl App {
                 }
                 self.selected.clear();
                 self.busy = Busy::Deleting;
-                self.status = format!("正在清理 {} 个文件…", items.len());
+                self.status = format!("正在复核并清理 {} 个文件…", items.len());
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
+                    let entries: Vec<FileEntry> = items
+                        .iter()
+                        .map(|it| FileEntry {
+                            path: it.filename.clone(),
+                            size: it.size.unwrap_or(0),
+                            mtime_ft: it.date_modified.unwrap_or(0),
+                            id: file_identity(&it.filename),
+                        })
+                        .collect();
+                    let mut bad: Vec<String> = Vec::new();
+                    for e in &entries {
+                        if let Err(err) = verify_for_delete(e, permanent) {
+                            bad.push(format!("{}：{err}", e.path));
+                        }
+                    }
+                    if !bad.is_empty() {
+                        let _ = tx.send(Msg::PreflightFailed {
+                            count: bad.len(),
+                            sample: bad.into_iter().take(10).collect(),
+                        });
+                        ctx2.request_repaint();
+                        return;
+                    }
                     let mut ok = 0usize;
                     let mut failed = 0usize;
                     let mut bytes = 0u64;
-                    for it in &items {
-                        let size = it.size.unwrap_or(0);
-                        match delete_path(&it.filename, permanent) {
+                    for e in &entries {
+                        let res = match verify_for_delete(e, permanent) {
+                            Ok(()) => delete_path(&e.path, permanent),
+                            Err(err) => Err(err),
+                        };
+                        match res {
                             Ok(()) => {
                                 ok += 1;
-                                bytes += size;
+                                bytes += e.size;
                                 let _ = tx.send(Msg::DeleteItem {
-                                    path: it.filename.clone(),
+                                    path: e.path.clone(),
                                     ok: true,
                                     err: String::new(),
                                 });
                             }
-                            Err(e) => {
+                            Err(err) => {
                                 failed += 1;
                                 let _ = tx.send(Msg::DeleteItem {
-                                    path: it.filename.clone(),
+                                    path: e.path.clone(),
                                     ok: false,
-                                    err: e,
+                                    err,
                                 });
                             }
                         }
                         ctx2.request_repaint();
                     }
                     let _ = tx.send(Msg::DeleteDone {
-                        total: items.len(),
+                        total: entries.len(),
                         ok,
                         failed,
                         bytes,
@@ -1093,10 +1379,41 @@ impl App {
                     }
                 }
                 self.busy = Busy::Deleting;
-                self.status = "正在清理…".to_string();
+                self.status = "正在复核文件是否变化…".to_string();
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
+                    // 预检：任何一项在审批后发生变化就整批取消，一个文件都不删
+                    let mut bad: Vec<String> = Vec::new();
+                    for cat in &targets {
+                        if cat.special == CatSpecial::RecycleBin {
+                            let (cur_size, cur_count) = recycle_bin_info();
+                            if cur_size != cat.size || cur_count != cat.count {
+                                bad.push(format!(
+                                    "回收站内容已变化（原 {} 项 / {}，现 {} 项 / {}），请重新确认",
+                                    cat.count,
+                                    human_size(cat.size),
+                                    cur_count,
+                                    human_size(cur_size)
+                                ));
+                            }
+                            continue;
+                        }
+                        for entry in &cat.files {
+                            if let Err(e) = verify_for_delete(entry, permanent) {
+                                bad.push(format!("{}：{e}", entry.path));
+                            }
+                        }
+                    }
+                    if !bad.is_empty() {
+                        let _ = tx.send(Msg::PreflightFailed {
+                            count: bad.len(),
+                            sample: bad.into_iter().take(10).collect(),
+                        });
+                        ctx2.request_repaint();
+                        return;
+                    }
+
                     let mut total_items = 0usize;
                     let mut ok_items = 0usize;
                     let mut failed_items = 0usize;
@@ -1134,13 +1451,27 @@ impl App {
                             let mut ok = 0usize;
                             let mut failed = 0usize;
                             let mut bytes = 0u64;
-                            for (k, (path, size)) in cat.files.iter().enumerate() {
-                                match delete_path(path, permanent) {
+                            let mut skipped_logged = 0usize;
+                            for (k, entry) in cat.files.iter().enumerate() {
+                                let res = match verify_for_delete(entry, permanent) {
+                                    Ok(()) => delete_path(&entry.path, permanent),
+                                    Err(err) => Err(err),
+                                };
+                                match res {
                                     Ok(()) => {
                                         ok += 1;
-                                        bytes += *size;
+                                        bytes += entry.size;
                                     }
-                                    Err(_) => failed += 1,
+                                    Err(err) => {
+                                        failed += 1;
+                                        if skipped_logged < 20 {
+                                            skipped_logged += 1;
+                                            let _ = tx.send(Msg::ItemSkipped {
+                                                path: entry.path.clone(),
+                                                reason: err,
+                                            });
+                                        }
+                                    }
                                 }
                                 if k > 0 && k % 512 == 0 {
                                     let _ = tx.send(Msg::CatProgress {
@@ -1199,11 +1530,12 @@ impl App {
                 Msg::CatsScanned(res) => {
                     self.cats_loading = false;
                     match res {
-                        Ok(cats) => {
+                        Ok((cats, rb)) => {
                             let total: u64 = cats.iter().map(|c| c.size).sum();
                             self.cats = cats;
+                            self.recycle_bin = Some(rb);
                             self.status = format!(
-                                "共发现 {} 类可清理内容，合计 {}",
+                                "共发现 {} 类可清理内容，逻辑大小合计 {}（回收站另计）",
                                 self.cats.iter().filter(|c| c.size > 0).count(),
                                 human_size(total)
                             );
@@ -1211,7 +1543,7 @@ impl App {
                             if self.demo_mode && !self.demo_done {
                                 self.demo_done = true;
                                 for c in &mut self.cats {
-                                    if c.size > 0 {
+                                    if select_all_target(c) {
                                         c.selected = true;
                                     }
                                 }
@@ -1229,6 +1561,21 @@ impl App {
                             self.log.push(format!("统计失败: {e}"));
                         }
                     }
+                }
+                Msg::PreflightFailed { count, sample } => {
+                    self.busy = Busy::Idle;
+                    self.status = format!(
+                        "已取消清理：有 {count} 项文件已变化或受保护，未删除任何文件；请重新统计后再审批"
+                    );
+                    self.log.push(format!(
+                        "删除前复核未通过：{count} 项变化/受保护，未执行删除"
+                    ));
+                    for s in sample {
+                        self.log.push(format!("  {s}"));
+                    }
+                }
+                Msg::ItemSkipped { path, reason } => {
+                    self.log.push(format!("跳过: {path} — {reason}"));
                 }
                 Msg::DeleteItem { path, ok, err } => {
                     if ok {
@@ -1256,6 +1603,14 @@ impl App {
                             c.files.clear();
                             c.selected = false;
                         }
+                        if let Some(rb) = self.recycle_bin.as_mut() {
+                            if rb.name == name {
+                                rb.size = 0;
+                                rb.count = 0;
+                                rb.files.clear();
+                                rb.selected = false;
+                            }
+                        }
                     }
                     let line = match err {
                         Some(e) => format!("清理「{name}」失败: {e}"),
@@ -1276,11 +1631,11 @@ impl App {
                     self.busy = Busy::Idle;
                     let verb = freed_verb(self.approval_permanent, false);
                     self.status = format!(
-                        "清理完成: {verb} {}，成功 {ok}/{total} 项，失败 {failed} 项",
+                        "清理完成: {verb} {}（按文件逻辑大小计），成功 {ok}/{total} 项，失败 {failed} 项",
                         human_size(bytes)
                     );
                     self.log.push(format!(
-                        "清理完成: {verb} {}，成功 {ok}/{total} 项，失败 {failed} 项",
+                        "清理完成: {verb} {}（按文件逻辑大小计），成功 {ok}/{total} 项，失败 {failed} 项",
                         human_size(bytes)
                     ));
                 }
@@ -1323,7 +1678,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let info = match self.tab {
                         Tab::Clean => format!(
-                            "可清理 {} 类 · 合计 {}",
+                            "可清理 {} 类 · 逻辑大小 {}",
                             self.cats.iter().filter(|c| c.size > 0).count(),
                             human_size(self.cats.iter().map(|c| c.size).sum::<u64>())
                         ),
@@ -1455,9 +1810,12 @@ impl App {
                         .sum();
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("已选 {n} 类 / {}", human_size(bytes)))
-                                .size(15.5)
-                                .strong(),
+                            egui::RichText::new(format!(
+                                "已选 {n} 类 · 逻辑大小 {}",
+                                human_size(bytes)
+                            ))
+                            .size(15.5)
+                            .strong(),
                         );
                         ui.add_space(8.0);
                         if ui
@@ -1472,7 +1830,7 @@ impl App {
                         ui.add_space(4.0);
                         if ui.button("全选").clicked() {
                             for c in &mut self.cats {
-                                if c.size > 0 {
+                                if select_all_target(c) {
                                     c.selected = true;
                                 }
                             }
@@ -1564,6 +1922,37 @@ impl App {
                 .size(15.0),
             );
         });
+        if let Some(rb) = self.recycle_bin.clone() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("回收站（单独处理，不参与全选）")
+                        .strong()
+                        .size(15.5),
+                );
+                let rb_txt = if rb.size > 0 {
+                    format!("{} · {} 项", human_size(rb.size), rb.count)
+                } else {
+                    "空".to_string()
+                };
+                ui.label(egui::RichText::new(rb_txt).monospace().size(15.0));
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(
+                        self.busy == Busy::Idle && rb.size > 0,
+                        egui::Button::new("清空回收站…"),
+                    )
+                    .clicked()
+                {
+                    self.submit_recycle_bin();
+                }
+                ui.label(
+                    egui::RichText::new("清空不可恢复，审批时会单独确认")
+                        .weak()
+                        .size(13.5),
+                );
+            });
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_sized([20.0, 18.0], egui::Label::new(""));
@@ -1573,7 +1962,7 @@ impl App {
             );
             ui.add_sized(
                 [100.0, 18.0],
-                egui::Label::new(egui::RichText::new("可释放").weak().size(13.5)),
+                egui::Label::new(egui::RichText::new("逻辑大小").weak().size(13.5)),
             );
             ui.label(egui::RichText::new("说明").weak().size(13.5));
         });
@@ -1597,6 +1986,7 @@ impl App {
                     let desc = self.cats[i].desc.clone();
                     let size = self.cats[i].size;
                     let count = self.cats[i].count;
+                    let in_select_all = self.cats[i].in_select_all;
                     let mut sel = self.cats[i].selected;
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut sel, "").changed() {
@@ -1625,11 +2015,14 @@ impl App {
                             [100.0, 22.0],
                             egui::Label::new(egui::RichText::new(size_txt).monospace().size(16.5)),
                         );
-                        let info = if count > 0 {
+                        let mut info = if count > 0 {
                             format!("{desc}（{count} 个文件）")
                         } else {
                             desc.clone()
                         };
+                        if !in_select_all {
+                            info.push_str("（不参与全选）");
+                        }
                         ui.label(egui::RichText::new(info).weak().size(13.5));
                     });
                     ui.add_space(5.0);
@@ -1654,7 +2047,7 @@ impl App {
                         ),
                     );
                     ui.label(
-                        egui::RichText::new("全部类别可清理的总大小")
+                        egui::RichText::new("全部类别文件的逻辑大小（不等于实际释放空间）")
                             .weak()
                             .size(13.5),
                     );
@@ -1723,6 +2116,7 @@ impl App {
         let kind = std::mem::replace(&mut self.approval_kind, ApproveKind::None);
         let mut permanent = self.approval_permanent;
         let rejected = self.approval_rejected;
+        let recycle_only = is_recycle_only(&kind);
 
         let mut lines: Vec<(String, u64)> = Vec::new();
         let mut total: u64 = 0;
@@ -1798,7 +2192,7 @@ impl App {
             } else {
                 ui.label(
                     egui::RichText::new(format!(
-                        "将清理以下 {} 类内容，合计可释放 {}",
+                        "将清理以下 {} 类内容，逻辑大小合计 {}",
                         lines.len(),
                         human_size(total)
                     ))
@@ -1817,17 +2211,26 @@ impl App {
                 }
             }
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("清理方式").strong().size(15.0));
-            ui.radio_value(
-                &mut permanent,
-                false,
-                "移入回收站（可恢复；不会立刻腾出空间，需要之后清空回收站）",
-            );
-            ui.radio_value(
-                &mut permanent,
-                true,
-                "永久删除（直接腾出空间，删了找不回来）",
-            );
+            if recycle_only {
+                ui.label(
+                    egui::RichText::new("清理方式：清空回收站（永久删除，不可恢复）")
+                        .strong()
+                        .size(16.0)
+                        .color(DANGER),
+                );
+            } else {
+                ui.label(egui::RichText::new("清理方式").strong().size(15.0));
+                ui.radio_value(
+                    &mut permanent,
+                    false,
+                    "移入回收站（可恢复；不会立刻腾出空间，需要之后清空回收站）",
+                );
+                ui.radio_value(
+                    &mut permanent,
+                    true,
+                    "永久删除（直接腾出空间，删了找不回来）",
+                );
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add(primary_button("批准，下一步 →")).clicked() {
@@ -1857,6 +2260,7 @@ impl App {
         }
         let mut event: Option<FlowEvent> = None;
         let permanent = self.approval_permanent;
+        let recycle_only = is_recycle_only(&self.approval_kind);
         let resp = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
             ui.set_min_width(620.0);
             ui.label(egui::RichText::new("最后确认").size(24.0).strong());
@@ -1868,7 +2272,7 @@ impl App {
                     let total: u64 = cats.iter().map(|c| c.size).sum();
                     ui.label(
                         egui::RichText::new(format!(
-                            "将清理 {} 类内容，合计 {}",
+                            "将清理 {} 类内容，逻辑大小合计 {}",
                             cats.len(),
                             human_size(total)
                         ))
@@ -1897,7 +2301,14 @@ impl App {
                 ApproveKind::None => {}
             }
             ui.add_space(10.0);
-            if permanent {
+            if recycle_only {
+                ui.label(
+                    egui::RichText::new("删除方式：清空回收站（永久删除，不可恢复）")
+                        .size(16.5)
+                        .strong()
+                        .color(DANGER),
+                );
+            } else if permanent {
                 ui.label(
                     egui::RichText::new("删除方式：永久删除 —— 删除后找不回来")
                         .size(16.5)
@@ -2070,5 +2481,112 @@ mod tests {
         assert_eq!(freed_verb(false, false), "移入回收站");
         // 清空回收站这个分类本身就是释放空间
         assert_eq!(freed_verb(false, true), "释放");
+    }
+
+    fn test_cat(name: &str, files: Vec<FileEntry>) -> CleanCat {
+        let size = files.iter().map(|f| f.size).sum();
+        CleanCat {
+            name: name.to_string(),
+            desc: String::new(),
+            size,
+            count: files.len(),
+            files,
+            selected: false,
+            special: CatSpecial::None,
+            in_select_all: true,
+        }
+    }
+
+    #[test]
+    fn dedup_by_file_identity_keeps_one_copy() {
+        let id = FileId {
+            volume: 1,
+            index_high: 2,
+            index_low: 3,
+        };
+        let entry = |path: &str, size: u64, id: Option<FileId>| FileEntry {
+            path: path.to_string(),
+            size,
+            mtime_ft: 0,
+            id,
+        };
+        let mut cats = vec![
+            test_cat("A", vec![entry("a", 100, Some(id))]),
+            test_cat("B", vec![entry("b", 100, Some(id)), entry("c", 50, None)]),
+        ];
+        dedup_categories(&mut cats);
+        assert_eq!((cats[0].size, cats[0].count), (100, 1));
+        assert_eq!((cats[1].size, cats[1].count), (50, 1));
+        assert_eq!(cats[1].files[0].path, "c");
+    }
+
+    #[test]
+    fn verify_entry_detects_replaced_file() {
+        let dir = std::env::temp_dir().join(format!("evclean-verify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.bin");
+        std::fs::write(&p, b"hello").unwrap();
+        let path = p.to_string_lossy().to_string();
+        let meta = std::fs::metadata(&p).unwrap();
+        let entry = FileEntry {
+            path: path.clone(),
+            size: meta.len(),
+            mtime_ft: system_time_to_ft(meta.modified().unwrap()),
+            id: file_identity(&path),
+        };
+        assert!(entry.id.is_some());
+        assert!(verify_entry(&entry).is_ok());
+
+        // 换成同路径、同大小的新文件：文件身份变了，必须拒绝
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"world").unwrap();
+        let err = verify_entry(&entry).unwrap_err();
+        assert!(err.contains("身份") || err.contains("变化"), "got {err}");
+
+        // 文件被删掉也要拒绝
+        std::fs::remove_file(&p).unwrap();
+        assert!(verify_entry(&entry).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_bin_is_handled_separately() {
+        let rb = CleanCat {
+            name: "回收站".to_string(),
+            desc: String::new(),
+            size: 10,
+            count: 1,
+            files: vec![],
+            selected: false,
+            special: CatSpecial::RecycleBin,
+            in_select_all: false,
+        };
+        assert!(is_recycle_only(&ApproveKind::Clean(vec![rb.clone()])));
+        assert!(!select_all_target(&rb));
+
+        let normal = CleanCat {
+            name: "缓存".to_string(),
+            size: 10,
+            count: 1,
+            special: CatSpecial::None,
+            in_select_all: true,
+            ..rb.clone()
+        };
+        assert!(!is_recycle_only(&ApproveKind::Clean(vec![normal.clone()])));
+        assert!(select_all_target(&normal));
+
+        let old_backup = CleanCat {
+            in_select_all: false,
+            ..normal.clone()
+        };
+        assert!(!select_all_target(&old_backup));
+    }
+
+    #[test]
+    fn drive_root_parsing() {
+        assert_eq!(drive_root_of(r"C:\Users\a"), Some(r"C:\".to_string()));
+        assert_eq!(drive_root_of(r"\\server\share\a"), None);
+        assert_eq!(drive_root_of("relative/path"), None);
     }
 }
