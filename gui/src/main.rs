@@ -174,6 +174,11 @@ fn decode_es_output(stdout: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
+/// es.exe 会把目录也列出来（路径以 \ 结尾、size 为 null）；清理只针对文件
+fn keep_file_item(it: &EsItem) -> bool {
+    !it.filename.ends_with('\\')
+}
+
 fn es_list_all(es: &str, path: &str) -> Result<Vec<EsItem>, String> {
     let mut cmd = Command::new(es);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -183,7 +188,10 @@ fn es_list_all(es: &str, path: &str) -> Result<Vec<EsItem>, String> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str::<Vec<EsItem>>(&text).map_err(|e| format!("解析 es.exe 输出失败: {e}"))
+    let mut items = serde_json::from_str::<Vec<EsItem>>(&text)
+        .map_err(|e| format!("解析 es.exe 输出失败: {e}"))?;
+    items.retain(keep_file_item);
+    Ok(items)
 }
 
 fn run_es_search(
@@ -211,12 +219,14 @@ fn run_es_search(
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str::<Vec<EsItem>>(&text).map_err(|e| {
+    let mut items = serde_json::from_str::<Vec<EsItem>>(&text).map_err(|e| {
         format!(
             "解析 es.exe 输出失败: {e}: {}",
             text.chars().take(120).collect::<String>()
         )
-    })
+    })?;
+    items.retain(keep_file_item);
+    Ok(items)
 }
 
 fn resolve_es() -> Option<PathBuf> {
@@ -1573,6 +1583,8 @@ impl App {
                     for s in sample {
                         self.log.push(format!("  {s}"));
                     }
+                    // 复核没过通常意味着磁盘上有变化，自动重新统计一遍拿最新状态
+                    self.start_cats_scan(ctx);
                 }
                 Msg::ItemSkipped { path, reason } => {
                     self.log.push(format!("跳过: {path} — {reason}"));
@@ -1595,8 +1607,8 @@ impl App {
                     bytes,
                     err,
                 } => {
-                    // 只有确实清掉了一些才把该分类清零；全部失败保留原样，方便重试
-                    if ok > 0 {
+                    // 只有整类都成功才清零；有失败/跳过就保留，等自动重新统计后显示真实剩余
+                    if ok > 0 && failed == 0 {
                         if let Some(c) = self.cats.iter_mut().find(|c| c.name == name) {
                             c.size = 0;
                             c.count = 0;
@@ -1638,6 +1650,8 @@ impl App {
                         "清理完成: {verb} {}（按文件逻辑大小计），成功 {ok}/{total} 项，失败 {failed} 项",
                         human_size(bytes)
                     ));
+                    // 清理后自动重新统计，加载最新状态（含回收站变化）
+                    self.start_cats_scan(ctx);
                 }
             }
         }
@@ -2588,5 +2602,21 @@ mod tests {
         assert_eq!(drive_root_of(r"C:\Users\a"), Some(r"C:\".to_string()));
         assert_eq!(drive_root_of(r"\\server\share\a"), None);
         assert_eq!(drive_root_of("relative/path"), None);
+    }
+
+    #[test]
+    fn es_directory_entries_are_filtered() {
+        let dir = EsItem {
+            filename: r"C:\Temp\sub\".to_string(),
+            size: None,
+            date_modified: None,
+        };
+        let file = EsItem {
+            filename: r"C:\Temp\a.tmp".to_string(),
+            size: Some(10),
+            date_modified: Some(1),
+        };
+        assert!(!keep_file_item(&dir));
+        assert!(keep_file_item(&file));
     }
 }

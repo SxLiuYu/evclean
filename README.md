@@ -2,9 +2,9 @@
 
 `evclean.py` 是一个单文件 Python 工具（只用标准库），靠 [Everything](https://www.voidtools.com/)（voidtools）的 NTFS 索引 + 官方命令行 `es.exe` 做全盘查询。
 
-## 下载 v0.0.2
+## 下载 v0.0.3
 
-Windows x64 安装包在 [Releases](https://github.com/SxLiuYu/evclean/releases) 页面：`evclean-v0.0.2-windows-x64.zip`，内含 `evclean.py`、`evclean-gui.exe`、`README.md`。
+Windows x64 安装包在 [Releases](https://github.com/SxLiuYu/evclean/releases) 页面：`evclean-v0.0.3-windows-x64.zip`，内含 `evclean.py`、`evclean-gui.exe`、`README.md`。
 
 本仓库不附带第三方二进制（Everything、`es.exe`），需要自己从 [voidtools](https://www.voidtools.com/) 下载；把 `es.exe` 放到与 `evclean.py` / `evclean-gui.exe` 相同的目录即可。CLI 需要 Python 3.10+，GUI 是独立 exe、不需要 Python。
 
@@ -61,9 +61,10 @@ python -I evclean.py clean --paths to_delete.txt --apply   # 真正移入回收�
 - 一键清理：用 Everything 索引把清理项按人话分类列出来——用户临时文件（%TEMP%）、系统临时文件、Windows 更新缓存、浏览器缓存（Chrome/Edge）、缩略图缓存、显卡着色器缓存、系统日志与错误报告（Windows\Logs、WER）、开发工具缓存（pnpm/gradle/cargo/npm/pip/go）、聊天软件/工具日志与升级包、旧备份文件（wecom-refresh，保留最新一份）——每项显示逻辑大小和文件数，表格末尾有「合计」行，勾选后提交审批（默认全不勾选）。旧备份属于唯一副本，不参与「全选」。
 - 回收站单独放在列表上方，不参与一键清理的全选，只能通过「清空回收站…」按钮单独审批；审批弹窗会明确写「清空回收站（永久删除，不可恢复）」。
 - 大小显示的是**逻辑大小**（文件大小之和，不是实际释放空间），并按卷号 + 文件 ID 对硬链接去重；移入回收站不会立刻释放空间。
+- 清理完成后自动重新统计分类和回收站（删除前复核取消时也会自动重新统计）。
 - 删除前复核：扫描时冻结每个文件的路径、大小、修改时间和文件 ID；最终确认后先整批复核，任何一项变化/受保护/文件被替换都会取消整批、一个文件都不删；逐个删除前还会再复核一次。回收站不可用（非固定盘或查询失败）时跳过该文件，不会改成永久删除。
 - 调 es.exe 用 `CREATE_NO_WINDOW`，不会闪控制台黑窗。
-- 审批是**两步**：① 审批确认弹窗（列出分类与逻辑大小，选「移入回收站」或「永久删除」）→ 点「批准，下一步 →」；② 最后确认弹窗 → 点红色「确认清理」才真正执行；二次确认页可以「返回修改」退回第一步，弹窗外点击或 Esc 等于取消。状态机有单测覆盖（`cargo test`，12 passed）。
+- 审批是**两步**：① 审批确认弹窗（列出分类与逻辑大小，选「移入回收站」或「永久删除」）→ 点「批准，下一步 →」；② 最后确认弹窗 → 点红色「确认清理」才真正执行；二次确认页可以「返回修改」退回第一步，弹窗外点击或 Esc 等于取消。状态机有单测覆盖（`cargo test`，13 passed）。
 - Everything 搜索页：Everything 语法搜索、路径过滤、条数、排序、快捷预设（大文件/旧安装包日志/压缩包/临时目录），结果里系统/受保护路径标黄并在提交时自动排除；审批弹窗只显示数量/合计，文件清单折叠在「查看文件清单」里。
 - 受保护路径（与 evclean.py 一致）：盘根、Windows、Program Files*、ProgramData\Microsoft、System Volume Information、$Recycle.Bin、Recovery、Boot、\Users 根、当前用户主目录、pagefile/hiberfil/swapfile。
 - 找不到 es.exe 时依次找 exe 同目录 / 上级目录 / PATH（也可用环境变量 `EVCLEAN_ES`）；Everything 没在运行时会拉起 `everything\Everything.exe`（普通权限，可用 `EVCLEAN_EVERYTHING` 覆盖）。
